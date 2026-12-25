@@ -13,3 +13,5 @@ __pycache__/
 
 # Testing cache
 .pytest_cache/
+# Salesforce local state
+.sf/
