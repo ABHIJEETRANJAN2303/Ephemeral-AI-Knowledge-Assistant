@@ -1,10 +1,22 @@
 import zipfile
+import os
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from io import BytesIO
 from pypdf import PdfReader
 from docx import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import FAISS
+from uuid import uuid4
+from langchain_community.vectorstores import FAISS
+from pydantic import BaseModel
+from dotenv import load_dotenv
+from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+
+load_dotenv()
 
 app = FastAPI(
     title="Ephemeral AI Knowledge Assistant",
@@ -13,6 +25,41 @@ app = FastAPI(
 )
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
+
+embedding_model = HuggingFaceEmbeddings(
+    model_name = "sentence-transformers/all-MiniLM-L6-v2"
+)
+
+llm = ChatGroq(
+    model="openai/gpt-oss-120b",
+    temperature=0
+)
+
+prompt = ChatPromptTemplate.from_template("""
+You are a document question-answering assistant.
+
+Answer the question using ONLY the provided context.
+
+If the context does not contain enough information,
+clearly say that the document does not provide enough information.
+
+Context:
+{context}
+
+Question:
+{question}
+""")
+
+parser = StrOutputParser()
+
+rag_chain = prompt | llm | parser
+
+sessions = {}
+
+class ChatRequest(BaseModel):
+    session_id: str
+    question: str
+    top_k: int = 3
 
 @app.get("/health")
 def health_check():
@@ -160,6 +207,49 @@ def chunk_document(pages, filename: str):
 
     return chunks
 
+def retrieve_chunks(session_id: str, question: str, k: int = 3):
+    vector_store = sessions.get(session_id)
+
+    if vector_store is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Session not found or expired"
+        )
+
+    results = vector_store.similarity_search(
+        question,
+        k=k
+    )
+
+    return results
+
+@app.post("/chat")
+def chat(request: ChatRequest):
+
+    results = retrieve_chunks(
+        request.session_id,
+        request.question,
+        request.top_k
+    )
+
+    context = "\n\n".join(
+        doc.page_content for doc in results
+    )
+
+    answer = rag_chain.invoke({
+        "context": context,
+        "question": request.question
+    })
+
+    sources = [
+        doc.metadata for doc in results
+    ]
+
+    return {
+        "answer": answer,
+        "sources": sources
+    }
+
 @app.post("/upload")
 async def upload_document(file: UploadFile = File(...)):
 
@@ -213,6 +303,34 @@ async def upload_document(file: UploadFile = File(...)):
         file.filename or "uploaded_document"
     )
 
+    vectors = embedding_model.embed_documents(
+        [chunk["text"] for chunk in chunks]
+    )
+
+    text_embeddings = [
+        (chunk["text"],vector)
+        for chunk,vector in zip(chunks,vectors)
+    ]
+
+    metadatas = [
+        chunk["metadata"]
+        for chunk in chunks
+    ]
+
+    vector_store = FAISS.from_embeddings(
+        text_embeddings=text_embeddings,
+        embedding=embedding_model,
+        metadatas=metadatas
+    )
+
+    session_id = str(uuid4())
+    sessions[session_id] = vector_store
+
+    print("Vectors stored in FAISS:", vector_store.index.ntotal)
+
+    print("Total embeddings:", len(vectors))
+    print("Vector dimensions:", len(vectors[0]))
+
     if not total_text:
         raise HTTPException(
             status_code=400,
@@ -225,5 +343,6 @@ async def upload_document(file: UploadFile = File(...)):
         "total_characters": len(total_text),
         "total_chunks": len(chunks),
         "first_chunk_preview": chunks[0]["text"][:500] if chunks else "",
-        "first_chunk_metadata": chunks[0]["metadata"] if chunks else {}
+        "first_chunk_metadata": chunks[0]["metadata"] if chunks else {},
+        "session_id": session_id,
     }
