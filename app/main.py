@@ -1,5 +1,6 @@
 import zipfile
 import os
+import re
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from io import BytesIO
@@ -15,6 +16,8 @@ from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from rank_bm25 import BM25Okapi
+from langchain_core.documents import Document
 
 load_dotenv()
 
@@ -53,6 +56,8 @@ Question:
 parser = StrOutputParser()
 
 rag_chain = prompt | llm | parser
+
+bm25_sessions = {}
 
 sessions = {}
 
@@ -201,7 +206,8 @@ def chunk_document(pages, filename: str):
                 "text": chunk,
                 "metadata": {
                     "source": filename,
-                    "page": page["page"]
+                    "page": page["page"],
+                    "chunk_id": len(chunks)
                 }
             })
 
@@ -223,14 +229,148 @@ def retrieve_chunks(session_id: str, question: str, k: int = 3):
 
     return results
 
+STOP_WORDS = {
+    "a", "an", "the", "is", "are", "was", "were",
+    "when", "where", "what", "who", "why", "how",
+    "and", "or", "but", "in", "on", "at", "to",
+    "of", "for", "with", "by", "from"
+}
+
+
+def tokenize(text: str):
+    words = re.findall(r"\b[a-z0-9]+\b", text.lower())
+
+    return [
+        word for word in words
+        if word not in STOP_WORDS
+    ]
+
+def retrieve_bm25(session_id: str, question: str, k: int = 3):
+    session = bm25_sessions.get(session_id)
+
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Session not found or expired"
+        )
+
+    query_tokens = tokenize(question)
+
+    if not query_tokens:
+        return []
+
+    scores = session["index"].get_scores(query_tokens)
+
+    if max(scores) <= 0:
+        return []
+
+    top_indices = sorted(
+        range(len(scores)),
+        key=lambda i: scores[i],
+        reverse=True
+    )[:k]
+
+    results = [
+        Document(
+            page_content=session["chunks"][i]["text"],
+            metadata=session["chunks"][i]["metadata"]
+        )
+        for i in top_indices
+    ]
+
+    return results
+
+def reciprocal_rank_fusion(
+    dense_results,
+    sparse_results,
+    k=3,
+    rrf_constant=60
+):
+    fused_scores = {}
+    chunk_lookup = {}
+
+    for results in [dense_results, sparse_results]:
+        for rank, doc in enumerate(results, start=1):
+            chunk_id = doc.metadata["chunk_id"]
+
+            fused_scores[chunk_id] = (
+                fused_scores.get(chunk_id, 0)
+                + 1 / (rrf_constant + rank)
+            )
+
+            chunk_lookup[chunk_id] = doc
+
+    ranked_chunk_ids = sorted(
+        fused_scores,
+        key=fused_scores.get,
+        reverse=True
+    )
+
+    return [
+        chunk_lookup[chunk_id]
+        for chunk_id in ranked_chunk_ids[:k]
+    ]
+
+def deduplicate_chunks(results):
+    seen_texts = set()
+    unique_results = []
+
+    for doc in results:
+        normalized_text = doc.page_content.strip()
+
+        if normalized_text not in seen_texts:
+            seen_texts.add(normalized_text)
+            unique_results.append(doc)
+
+    return unique_results
+
+def deduplicate_sources(results):
+    seen_sources = set()
+    unique_sources = []
+
+    for doc in results:
+        source_key = (
+            doc.metadata.get("source"),
+            doc.metadata.get("page")
+        )
+
+        if source_key not in seen_sources:
+            seen_sources.add(source_key)
+            unique_sources.append({
+                "source": source_key[0],
+                "page": source_key[1]
+            })
+
+    return unique_sources
+
 @app.post("/chat")
 def chat(request: ChatRequest):
 
-    results = retrieve_chunks(
+    dense_results = retrieve_chunks(
         request.session_id,
         request.question,
-        request.top_k
+        k=10
     )
+
+    sparse_results = retrieve_bm25(
+        request.session_id,
+        request.question,
+        k=10
+    )
+
+    results = reciprocal_rank_fusion(
+        dense_results,
+        sparse_results,
+        k=10
+    )
+
+    results = deduplicate_chunks(results)[:request.top_k]
+
+    if not results:
+        raise HTTPException(
+            status_code=404,
+            detail="No relevant chunks found for this question"
+        )
 
     context = "\n\n".join(
         doc.page_content for doc in results
@@ -241,9 +381,7 @@ def chat(request: ChatRequest):
         "question": request.question
     })
 
-    sources = [
-        doc.metadata for doc in results
-    ]
+    sources = deduplicate_sources(results)
 
     return {
         "answer": answer,
@@ -298,10 +436,23 @@ async def upload_document(file: UploadFile = File(...)):
         page["text"] for page in pages
     ).strip()
 
+    if not total_text:
+        raise HTTPException(
+            status_code=400,
+            detail="No extractable text found in the document"
+        )
+
     chunks = chunk_document(
         pages,
         file.filename or "uploaded_document"
     )
+
+    tokenized_chunks = [
+        tokenize(chunk["text"])
+        for chunk in chunks
+    ]
+
+    bm25_index = BM25Okapi(tokenized_chunks)
 
     vectors = embedding_model.embed_documents(
         [chunk["text"] for chunk in chunks]
@@ -326,16 +477,10 @@ async def upload_document(file: UploadFile = File(...)):
     session_id = str(uuid4())
     sessions[session_id] = vector_store
 
-    print("Vectors stored in FAISS:", vector_store.index.ntotal)
-
-    print("Total embeddings:", len(vectors))
-    print("Vector dimensions:", len(vectors[0]))
-
-    if not total_text:
-        raise HTTPException(
-            status_code=400,
-            detail="No extractable text found in the document"
-        )
+    bm25_sessions[session_id] = {
+        "index": bm25_index,
+        "chunks": chunks
+    }
     
     return {
         "filename": file.filename,
