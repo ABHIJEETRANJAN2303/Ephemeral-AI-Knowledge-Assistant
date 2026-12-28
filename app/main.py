@@ -21,6 +21,10 @@ from langchain_core.documents import Document
 
 from rank_bm25 import BM25Okapi
 
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+
 load_dotenv()
 
 app = FastAPI(
@@ -28,6 +32,18 @@ app = FastAPI(
     description="Temporary document-based question answering API",
     version="1.0.0"
 )
+
+BASE_DIR = Path(__file__).resolve().parent
+
+app.mount(
+    "/static",
+    StaticFiles(directory=BASE_DIR / "static"),
+    name="static"
+)
+
+@app.get("/")
+def serve_dashboard():
+    return FileResponse(BASE_DIR / "static" / "index.html")
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
 
@@ -84,7 +100,29 @@ bm25_sessions = {}
 
 sessions = {}
 
+def delete_session_data(session_id: str):
+    sessions.pop(session_id, None)
+    bm25_sessions.pop(session_id, None)
+    chat_histories.pop(session_id, None)
+    session_last_active.pop(session_id, None)
+
+
+def cleanup_expired_sessions():
+    current_time = time.time()
+
+    expired_sessions = [
+        session_id
+        for session_id, last_active in session_last_active.items()
+        if current_time - last_active > SESSION_TIMEOUT_SECONDS
+    ]
+
+    for session_id in expired_sessions:
+        delete_session_data(session_id)
+
 chat_histories = {}
+
+SESSION_TIMEOUT_SECONDS = 30 * 60
+session_last_active = {}
 
 class ChatRequest(BaseModel):
     session_id: str
@@ -97,6 +135,12 @@ class ChatRequest(BaseModel):
         if not value.strip():
             raise ValueError("Question cannot be empty")
         return value
+
+@app.delete("/session/{session_id}")
+def clear_session(session_id: str):
+    delete_session_data(session_id)
+
+    return {"status": "cleared"}
 
 @app.get("/health")
 def health_check():
@@ -378,6 +422,16 @@ def deduplicate_sources(results):
 @app.post("/chat")
 def chat(request: ChatRequest):
 
+    cleanup_expired_sessions()
+
+    if request.session_id not in sessions:
+        raise HTTPException(
+            status_code=404,
+            detail="Session not found or expired"
+        )
+
+    session_last_active[request.session_id] = time.time()
+
     chat_history = chat_histories.get(request.session_id, [])
 
     standalone_question = request.question
@@ -490,6 +544,8 @@ def chat(request: ChatRequest):
 @app.post("/upload")
 async def upload_document(file: UploadFile = File(...)):
 
+    cleanup_expired_sessions()
+
     allowed_types = {
         ".pdf": "application/pdf",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -575,6 +631,8 @@ async def upload_document(file: UploadFile = File(...)):
 
     session_id = str(uuid4())
     sessions[session_id] = vector_store
+
+    session_last_active[session_id] = time.time()
 
     bm25_sessions[session_id] = {
         "index": bm25_index,

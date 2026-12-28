@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0d0d0d">
+    <title>Context — Chat with your documents</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+    <div class="app-container">
+
+        <header class="topbar">
+            <a href="/" class="brand">Context<span>.</span></a>
+
+            <button id="clear-session" class="clear-button" disabled>
+                New session
+            </button>
+        </header>
+
+        <main>
+
+            <!-- Welcome / Upload Screen -->
+            <section id="upload-section" class="welcome-section">
+
+                <div class="welcome-content">
+                    <h1>What would you like to know?</h1>
+
+                    <p class="subtitle">
+                        Upload a document and start a conversation.
+                    </p>
+
+                    <div class="upload-composer">
+
+                        <input type="file" id="file-input" accept=".pdf,.docx,.txt" hidden>
+
+                        <label for="file-input" class="file-label">
+                            <span class="upload-icon">＋</span>
+                            <span id="file-name">
+                                Attach a document
+                            </span>
+                        </label>
+
+                        <div class="composer-bottom">
+                            <span class="file-hint">
+                                PDF, DOCX or TXT · Max 10 MB
+                            </span>
+
+                            <button id="upload-button" class="upload-button">
+                                Upload
+                            </button>
+                        </div>
+
+                    </div>
+
+                    <p id="upload-status" class="status-message"></p>
+                </div>
+
+            </section>
+
+
+            <!-- Chat Screen -->
+            <section id="chat-section" class="chat-section hidden">
+
+                <div id="document-info" class="document-info"></div>
+
+                <div id="chat-messages" class="chat-messages">
+                    <div class="message assistant">
+                        Your document is ready. Ask me anything about it.
+                    </div>
+                </div>
+
+                <form id="chat-form" class="chat-composer">
+
+                    <input type="text" id="question-input" placeholder="Ask anything about your document..."
+                        autocomplete="off" required>
+
+                    <button type="submit" id="send-button">
+                        ↑
+                    </button>
+
+                </form>
+
+            </section>
+
+        </main>
+
+        <footer class="footer">
+            <p>
+                Free API usage limits apply. Temporary interruptions
+                may occur when the provider's quota is exhausted.
+            </p>
+            <p>Your documents and conversations are temporary.</p>
+        </footer>
+
+    </div>
+
+    <script src="/static/script.js"></script>
+</body>
+
+</html>
