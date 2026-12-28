@@ -4,8 +4,7 @@
 
 Context is a temporary document-chat application that allows users to upload PDF, DOCX, and TXT files and ask questions grounded in their contents. It combines dense semantic retrieval and sparse keyword retrieval to find relevant passages and generate accurate, context-aware answers using an LLM.
 
-![Context Homepage](<img width="2047" height="1331" alt="image" src="https://github.com/user-attachments/assets/30ba850b-ec3c-4a33-a77a-8fad8079c46a" />
-)
+
 
 ## Features
 
