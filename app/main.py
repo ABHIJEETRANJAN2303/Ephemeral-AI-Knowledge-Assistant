@@ -1,23 +1,25 @@
 import zipfile
-import os
 import re
+import time
+
+from io import BytesIO
+from uuid import uuid4
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from io import BytesIO
+from pydantic import BaseModel, Field, field_validator
+from dotenv import load_dotenv
+
 from pypdf import PdfReader
 from docx import Document
+
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from uuid import uuid4
-from langchain_community.vectorstores import FAISS
-from pydantic import BaseModel
-from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-from rank_bm25 import BM25Okapi
 from langchain_core.documents import Document
+
+from rank_bm25 import BM25Okapi
 
 load_dotenv()
 
@@ -41,30 +43,60 @@ llm = ChatGroq(
 prompt = ChatPromptTemplate.from_template("""
 You are a document question-answering assistant.
 
-Answer the question using ONLY the provided context.
-
-If the context does not contain enough information,
-clearly say that the document does not provide enough information.
+Rules:
+1. Answer using only the information in the provided context.
+2. Do not use outside knowledge or make unsupported assumptions.
+3. If the context does not contain enough evidence, clearly state:
+   "The document does not provide enough information to answer this question."
+4. Ignore context passages that are unrelated to the question.
+5. Be concise and factual.
 
 Context:
 {context}
 
 Question:
 {question}
+
+Answer:
 """)
 
-parser = StrOutputParser()
+rag_chain = prompt | llm
 
-rag_chain = prompt | llm | parser
+contextualize_prompt = ChatPromptTemplate.from_template("""
+Given the conversation history and the latest user question,
+rewrite the question as a standalone question.
+
+Do not answer the question.
+Preserve the original meaning.
+
+Conversation history:
+{chat_history}
+
+Latest question:
+{question}
+
+Standalone question:
+""")
+
+question_rewriter = contextualize_prompt | llm
 
 bm25_sessions = {}
 
 sessions = {}
 
+chat_histories = {}
+
 class ChatRequest(BaseModel):
     session_id: str
     question: str
-    top_k: int = 3
+    top_k: int = Field(default=3, ge=1, le=10)
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value):
+        if not value.strip():
+            raise ValueError("Question cannot be empty")
+        return value
 
 @app.get("/health")
 def health_check():
@@ -346,15 +378,46 @@ def deduplicate_sources(results):
 @app.post("/chat")
 def chat(request: ChatRequest):
 
+    chat_history = chat_histories.get(request.session_id, [])
+
+    standalone_question = request.question
+
+    if chat_history:
+        rewrite_start = time.perf_counter()
+
+        try:
+            rewrite_response = question_rewriter.invoke({
+                "chat_history": "\n".join(
+                    f"{message['role']}: {message['content']}"
+                    for message in chat_history[-6:]
+                ),
+                "question": request.question
+            })
+        except Exception:
+            raise HTTPException(
+                status_code=502,
+                detail="AI service is temporarily unavailable. Please try again."
+            )
+
+        rewrite_latency = time.perf_counter() - rewrite_start
+
+        standalone_question = rewrite_response.content
+
+        rewrite_usage = rewrite_response.usage_metadata or {}
+
+        print(f"Rewrite latency: {rewrite_latency:.2f} seconds")
+        print(f"Rewrite input tokens: {rewrite_usage.get('input_tokens', 0)}")
+        print(f"Rewrite output tokens: {rewrite_usage.get('output_tokens', 0)}")
+
     dense_results = retrieve_chunks(
         request.session_id,
-        request.question,
+        standalone_question,
         k=10
     )
 
     sparse_results = retrieve_bm25(
         request.session_id,
-        request.question,
+        standalone_question,
         k=10
     )
 
@@ -376,12 +439,48 @@ def chat(request: ChatRequest):
         doc.page_content for doc in results
     )
 
-    answer = rag_chain.invoke({
-        "context": context,
-        "question": request.question
+    start_time = time.perf_counter()
+
+    try:
+        response = rag_chain.invoke({
+            "context": context,
+            "question": request.question
+        })
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="AI service is temporarily unavailable. Please try again."
+        )
+
+    llm_latency = time.perf_counter() - start_time
+
+    answer = response.content
+    token_usage = response.usage_metadata or {}
+    input_tokens = token_usage.get("input_tokens", 0)
+    output_tokens = token_usage.get("output_tokens", 0)
+    total_tokens = token_usage.get("total_tokens", 0)
+
+    print(f"LLM latency: {llm_latency:.2f} seconds")
+    print(f"Input tokens: {input_tokens}")
+    print(f"Output tokens: {output_tokens}")
+    print(f"Total tokens: {total_tokens}")
+
+    if "does not provide enough information" in answer.lower():
+        sources = []
+    else:
+        sources = deduplicate_sources(results)
+
+    chat_history.append({
+        "role": "user",
+        "content": request.question
     })
 
-    sources = deduplicate_sources(results)
+    chat_history.append({
+        "role": "assistant",
+        "content": answer
+    })
+
+    chat_histories[request.session_id] = chat_history[-6:]
 
     return {
         "answer": answer,
